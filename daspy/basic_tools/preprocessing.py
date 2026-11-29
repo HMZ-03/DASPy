@@ -254,7 +254,14 @@ def _resampling_stream(data, fs, fs_new, up, down, window, cval, zi, final):
     else:
         raise ValueError('zi must be None, 0, or a resampling state dictionary')
 
-    buffer = np.concatenate((state['buffer'], data), axis=-1)
+    # Keep time samples contiguous for upfirdn. Time-by-channel H5 reads
+    # commonly arrive transposed; a Fortran-ordered buffer makes long FIRs
+    # repeatedly traverse widely strided memory on large DAS sections.
+    previous = state['buffer'].shape[-1]
+    buffer = np.empty((*data.shape[:-1], previous + data.shape[-1]),
+                      dtype=data.dtype, order='C')
+    buffer[..., :previous] = state['buffer']
+    buffer[..., previous:] = data
     total = state['n_input'] + data.shape[-1]
     first = state['n_output']
     # Output j depends on input through floor((j * down + half) / up).
@@ -374,7 +381,7 @@ def resampling(data, fs, fs_new, window=('kaiser', 5.0), padtype='constant',
         if padtype != 'constant':
             raise ValueError("Streaming resampling requires padtype='constant'")
         if np.issubdtype(data.dtype, np.integer) and up != down:
-            data = data.astype(np.float64)
+            data = data.astype(np.float64, order='C')
         return _resampling_stream(data, fs, fs_new, up, down, window,
                                    cval, zi, final)
     if final:

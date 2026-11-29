@@ -75,6 +75,16 @@ def test_state_is_not_mutated_and_settings_are_checked():
         resampling(x, 2500, 200, final=True)
 
 
+@pytest.mark.parametrize('dtype', [np.float32, np.float64, np.complex64, np.int32])
+def test_transposed_h5_layout_matches_scipy(dtype):
+    x = np.asfortranarray(np.random.default_rng(8).normal(size=(9, 7013)).astype(dtype))
+    a, state = resampling(x[:, :3199], 2500, 200, zi=0)
+    assert state['buffer'].flags.c_contiguous
+    b, state = resampling(x[:, 3199:], 2500, 200, zi=state, final=True)
+    np.testing.assert_array_equal(np.concatenate((a, b), axis=-1),
+                                  resampling(x, 2500, 200))
+
+
 def test_section_timestamps_and_empty_final_tail():
     x = np.random.default_rng(3).normal(size=(2, 1331))
     origin = DASDateTime(2026, 1, 24, 10, 37, 0)
