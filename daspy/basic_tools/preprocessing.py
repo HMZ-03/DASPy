@@ -8,7 +8,7 @@ from fractions import Fraction
 from numbers import Integral
 import numpy as np
 from numpy.fft import rfft, irfft, rfftfreq
-from scipy.signal import detrend, resample_poly
+from scipy.signal import detrend, firwin, resample_poly
 from scipy.signal.windows import tukey
 from daspy.basic_tools.filter import lowpass_cheby_2
 
@@ -216,8 +216,75 @@ def _resampling_ratio(fs, fs_new, max_denominator):
     return ratio.numerator, ratio.denominator
 
 
+def _resampling_window(window, up, down, dtype):
+    """Resolve the same FIR coefficients as SciPy's resample_poly."""
+    if up == down:
+        h = np.ones(1, dtype=dtype)
+    elif isinstance(window, (list, np.ndarray)):
+        h = np.asarray(window).copy()
+        if h.ndim != 1 or h.size == 0:
+            raise ValueError('window coefficients must be a nonempty 1-D array')
+    else:
+        rate = max(up, down)
+        h = firwin(20 * rate + 1, 1. / rate, window=window).astype(dtype)
+    return h
+
+
+def _resampling_stream(data, fs, fs_new, up, down, window, cval, zi, final):
+    """Resample bounded overlapping buffers on one global output grid."""
+    h = _resampling_window(window, up, down, data.dtype)
+    half = (len(h) - 1) // 2 if up != down else 0
+    initializing = np.isscalar(zi) and zi == 0
+    if initializing:
+        state = dict(up=up, down=down, fs=float(fs), fs_new=float(fs_new),
+                     coefficients=h, cval=cval, shape=data.shape[:-1],
+                     dtype=data.dtype, n_input=0, n_output=0, buffer_start=0,
+                     buffer=data[..., :0].copy(), finished=False)
+    elif isinstance(zi, dict) and zi.get('_daspy_resampling') == 1:
+        state = zi.copy()
+        if state['finished']:
+            raise ValueError('Resampling state has already been finalized')
+        if (state['up'] != up or state['down'] != down or
+                state['fs'] != float(fs) or state['fs_new'] != float(fs_new) or
+                state['shape'] != data.shape[:-1] or
+                state['dtype'] != data.dtype or state['cval'] != cval or
+                not np.array_equal(state['coefficients'], h)):
+            raise ValueError('Rates, channels, dtype and FIR settings must '
+                             'remain unchanged within a resampling stream')
+    else:
+        raise ValueError('zi must be None, 0, or a resampling state dictionary')
+
+    buffer = np.concatenate((state['buffer'], data), axis=-1)
+    total = state['n_input'] + data.shape[-1]
+    first = state['n_output']
+    # Output j depends on input through floor((j * down + half) / up).
+    # Wait for those samples, instead of padding every block boundary.
+    stop = ((total * up + down - 1) // down if final else
+            max(0, (total * up - half + down - 1) // down))
+    if stop > first:
+        result = resample_poly(buffer, up, down, axis=-1, window=h,
+                               padtype='constant', cval=cval)
+        offset = state['buffer_start'] * up // down
+        output = result[..., first - offset:stop - offset].copy()
+    else:
+        # Even an empty output must have SciPy's filtering dtype.
+        output = np.empty((*data.shape[:-1], 0),
+                          dtype=np.result_type(data.dtype, h.dtype))
+    # Keep enough left context for the next output. A buffer origin that is
+    # a multiple of down preserves the rational phase when calling SciPy.
+    keep = max(0, (stop * down + half - (len(h) - 1)) // up)
+    keep = min(total, keep // down * down)
+    state.update(_daspy_resampling=1, n_input=total, n_output=stop,
+                 buffer_start=keep,
+                 buffer=buffer[..., keep - state['buffer_start']:].copy(),
+                 finished=bool(final))
+    if final:
+        state['buffer'] = data[..., :0].copy()
+    return output, state
+
+
 def resampling(data, fs, fs_new, window=('kaiser', 5.0), padtype='constant',
-               cval=None, max_denominator=1000000):
+               cval=None, max_denominator=1000000, zi=None, final=False):
     """
     Resample a time series to a target rate with polyphase FIR filtering.
 
@@ -243,11 +310,25 @@ def resampling(data, fs, fs_new, window=('kaiser', 5.0), padtype='constant',
         ``fs_new / fs`` as a rational number. A relative rate error greater
         than 1e-12 is rejected rather than silently assigning a wrong rate.
     :type max_denominator: int
+    :param zi: None for independent, whole-array processing. Use 0 to start
+        a continuous stream, then pass the returned state to the next call.
+        The state retains bounded FIR context and the rational sampling phase.
+        Streaming requires ``padtype='constant'`` and unchanged rates,
+        channels, input dtype and FIR settings.
+    :type zi: None, 0 or dict
+    :param final: End a stream and emit the delayed tail using constant
+        boundary padding. Set on the last block, or on an empty final block.
+        Requires ``zi``. A finalized state cannot be reused.
+    :type final: bool
     :return: A new array with ``ceil(n_samples * up / down)`` time samples.
         Channel count is unchanged. Integer input is converted to float64
         before filtering; floating/complex input follows SciPy's dtype rules.
         Equal rates return an independent copy without filtering or casting.
-    :rtype: numpy.ndarray
+        With ``zi``, return ``(output, zf)`` instead; individual output blocks
+        can be empty or have different lengths from independent resampling.
+        Concatenating all blocks including the final tail matches whole-array
+        resampling, with a total of ``ceil(total_samples * up / down)`` samples.
+    :rtype: numpy.ndarray or (numpy.ndarray, dict)
     :raises ValueError: If rates, ratio accuracy, shape or dtype are invalid.
 
     The reduced ratio ``up / down`` determines the effective output rate
@@ -255,13 +336,16 @@ def resampling(data, fs, fs_new, window=('kaiser', 5.0), padtype='constant',
     :func:`downsampling`, this is not limited to integer decimation.
 
     .. note::
-       The default symmetric FIR is delay-compensated for offline processing;
-       it is not a causal, zero-latency streaming filter. Anti-aliasing removes
-       high frequencies during rate reduction, with a finite transition band.
+       The default symmetric FIR keeps the original time grid. Streaming
+       waits for the required future context (about 50 ms for 2400 or 2500
+       to 200 Hz with the default window), so it has nonzero latency.
+       Anti-aliasing has a finite transition band.
        The start-time grid is retained, but rounding the sample count can
        change the end boundary by less than one output sampling interval.
-       File/block boundaries still require overlap and a consistent sampling
-       grid; this function does not retain filter state between calls.
+       Only the beginning and finalized end of a stream are padded; internal
+       block boundaries use real samples. Pass ``zf`` between calls, and
+       restart with ``zi=0`` after an acquisition gap. Non-constant padding
+       remains available for independent calls with ``zi=None``.
 
     .. rubric:: Example
 
@@ -271,16 +355,30 @@ def resampling(data, fs, fs_new, window=('kaiser', 5.0), padtype='constant',
     >>> y = resampling(x, fs=2500, fs_new=200)
     >>> y.shape
     (2, 12000)
+    >>> a, state = resampling(x[:, :701], 2500, 200, zi=0)
+    >>> b, state = resampling(x[:, 701:], 2500, 200, zi=state, final=True)
+    >>> np.allclose(np.concatenate((a, b), axis=-1), y)
+    True
 
     .. seealso:: :meth:`daspy.Section.resampling`,
        :func:`scipy.signal.resample_poly`
     """
     data = np.asarray(data)
-    if data.ndim not in (1, 2) or data.size == 0:
+    if data.ndim not in (1, 2) or (data.size == 0 and
+            (zi is None or (data.ndim == 2 and data.shape[0] == 0))):
         raise ValueError('data must be a nonempty 1-D or 2-D array')
     if not np.issubdtype(data.dtype, np.number):
         raise ValueError('data must have a numeric dtype')
     up, down = _resampling_ratio(fs, fs_new, max_denominator)
+    if zi is not None:
+        if padtype != 'constant':
+            raise ValueError("Streaming resampling requires padtype='constant'")
+        if np.issubdtype(data.dtype, np.integer) and up != down:
+            data = data.astype(np.float64)
+        return _resampling_stream(data, fs, fs_new, up, down, window,
+                                   cval, zi, final)
+    if final:
+        raise ValueError('final requires a streaming state (zi)')
     if up == down:
         return data.copy()
     if np.issubdtype(data.dtype, np.integer):
@@ -483,7 +581,7 @@ def time_differential(data, fs, domain='time', prepend=0):
     :return: Differentiated data.
     """
     if domain == 'time':
-        if prepend == 'mean':
+        if isinstance(prepend, str) and prepend == 'mean':
             prepend = np.mean(data, axis=1).reshape((-1, 1))
         return np.diff(data, axis=1, prepend=prepend) * fs
     elif domain in ['frequency', 'freq']:

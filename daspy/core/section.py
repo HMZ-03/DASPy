@@ -851,7 +851,7 @@ class Section(object):
         return self
 
     def resampling(self, fs, window=('kaiser', 5.0), padtype='constant',
-                   cval=None, max_denominator=1000000):
+                   cval=None, max_denominator=1000000, zi=None, final=False):
         """
         Resample the time axis to a target rate with polyphase FIR filtering.
 
@@ -870,10 +870,22 @@ class Section(object):
         :param max_denominator: Maximum denominator of the sampling-rate
             ratio; insufficient accuracy raises ValueError.
         :type max_denominator: int
+        :param zi: None for an independent Section. Use 0 to initialize a
+            stream, then pass the returned state to the next input Section.
+            Input Sections must be consecutive and have the same spatial
+            metadata, original sampling rate, dtype and FIR settings.
+        :type zi: None, 0 or dict
+        :param final: Finalize a stream and emit its delayed tail. Set on the
+            last input Section, or on a consecutive empty Section with the
+            original sampling rate. Streaming supports constant padding only.
+        :type final: bool
         :return: This Section, modified in place. The actual rational output
-            rate is stored in ``self.fs``. Start time, spatial sampling,
-            channel numbers, gauge length and other metadata are unchanged.
-        :rtype: Section
+            rate is stored in ``self.fs``. With ``zi``, return the new state
+            instead. The Section still receives the output data in place,
+            but its start time moves to the first emitted sample on the
+            stream's output grid. Its output may be empty while buffering.
+            Spatial metadata is unchanged.
+        :rtype: Section or dict
         :raises ValueError: If the rates, ratio or input data are invalid.
 
         Unlike :meth:`downsampling`, this method can produce exactly 200 Hz
@@ -882,11 +894,11 @@ class Section(object):
         Resampling does not add information or undo prior aliasing.
 
         .. note::
-           The default FIR is delay-compensated for offline use. Separate
-           files need overlap and a consistent output grid to avoid boundary
-           artifacts. The output sample count is rounded upward, so the end
-           boundary can differ by less than one output sampling interval.
-           This method does not provide a streaming filter state.
+           Streaming preserves the delay-compensated alignment by waiting
+           for future context, about 50 ms for 2400/2500 to 200 Hz with the
+           default FIR. Pass the state between Sections and finalize the
+           last one. :meth:`daspy.Collection.process` manages this lifecycle
+           automatically. Independent calls pad each Section separately.
 
         .. rubric:: Example
 
@@ -903,11 +915,34 @@ class Section(object):
            :func:`scipy.signal.resample_poly`
         """
         up, down = _resampling_ratio(self.fs, fs, max_denominator)
+        output_fs = float(self.fs) * up / down
+        if isinstance(zi, dict):
+            if 'section_origin' not in zi:
+                raise ValueError('Use state returned by Section.resampling')
+            if abs(self.start_time - zi['section_next_time']) > 0.5 / self.fs:
+                raise ValueError('Input Sections must be consecutive; '
+                                 'restart with zi=0 after a gap')
+            origin = zi['section_origin']
+            first = zi['n_output']
+        else:
+            origin, first = self.start_time, 0
+        metadata = (self.dx, self.start_channel, self.start_distance,
+                    getattr(self, 'gauge_length', None))
+        if isinstance(zi, dict) and zi['section_metadata'] != metadata:
+            raise ValueError('Spatial metadata changed within a stream')
+        next_time = self.end_time
         data = resampling(self.data, self.fs, fs, window=window,
                           padtype=padtype, cval=cval,
-                          max_denominator=max_denominator)
+                          max_denominator=max_denominator, zi=zi, final=final)
+        if zi is not None:
+            data, state = data
+            state.update(section_origin=origin, section_next_time=next_time,
+                         section_metadata=metadata)
         self.data = data
-        self.fs = float(self.fs) * up / down
+        self.fs = output_fs
+        if zi is not None:
+            self.start_time = origin + first / output_fs
+            return state
         return self
 
     def trimming(self, xmin=None, xmax=None, chmin=None, chmax=None, tmin=None,

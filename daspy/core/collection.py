@@ -8,7 +8,7 @@ import warnings
 import pickle
 import inspect
 import numpy as np
-from copy import deepcopy
+from copy import copy, deepcopy
 from tqdm import tqdm
 from glob import glob
 from datetime import datetime
@@ -314,28 +314,40 @@ class Collection(object):
     def _optimize_for_continuity(self, operations):
         method_list = []
         kwargs_list = []
+        operations = deepcopy(operations)
+        fs = self.fs
         if not isinstance(operations[0], (list, tuple)):
             operations = [operations]
         for opera in operations:
             method, kwargs = opera
             if method == 'downsampling':
-                if_filter = ('tint' not in kwargs.keys() and 'fs' not in
-                    kwargs.keys()) or ('lowpass_filter' in kwargs.keys() and
-                    not kwargs['lowpass_filter'])
+                tint = kwargs.get('tint')
+                if tint is None and kwargs.get('fs') is not None:
+                    tint = round(fs / kwargs['fs'])
+                if_filter = (not tint or tint <= 1 or
+                             not kwargs.get('lowpass_filter', True))
                 if if_filter:
                     method_list.append('downsampling')
                     kwargs_list.append(kwargs)
                 else:
                     method_list.extend(['lowpass_cheby_2', 'downsampling'])
                     kwargs['lowpass_filter'] = False
-                    kwargs0 = dict(freq=self.fs/2/kwargs['tint'], zi=0)
+                    kwargs0 = dict(freq=fs/2/tint, zi=0)
                     kwargs_list.extend([kwargs0, kwargs])
+                if tint and tint > 1:
+                    fs /= tint
             else:
                 if method in ['taper', 'cosine_taper']:
                     kwargs.setdefault('side', 'both')
                 elif method in ['bandpass', 'bandstop', 'lowpass', 'highpass',
                                 'lowpass_cheby_2']:
                     kwargs.setdefault('zi', 0)
+                elif method == 'resampling':
+                    if kwargs.get('final', False):
+                        raise ValueError('Collection manages resampling finalization')
+                    if kwargs.get('zi') is None:
+                        kwargs['zi'] = 0
+                    fs = kwargs['fs']
 
                 method_list.append(method)
                 kwargs_list.append(kwargs)
@@ -348,8 +360,146 @@ class Collection(object):
             elif method == 'time_differential':
                 kwargs_list[j]['prepend'] = 0
             elif method in ['bandpass', 'bandstop', 'lowpass',
-                            'highpass', 'lowpass_cheby_2']:
+                            'highpass', 'lowpass_cheby_2', 'resampling']:
                 kwargs_list[j]['zi'] = 0
+
+    def _resampling_sections(self, method_list, kwargs_list, tolerance,
+                             read_kwargs):
+        """Yield nonempty processed blocks, finalizing FIR tails at gaps."""
+        filters = ('bandpass', 'bandstop', 'lowpass', 'highpass',
+                   'lowpass_cheby_2')
+        templates = {}
+        pending = None
+        previous = None
+
+        def apply(sec, start=0, index=0):
+            for j in range(start, len(method_list)):
+                if sec.nsp == 0:
+                    break
+                method, kwargs = method_list[j], kwargs_list[j]
+                if method in ('taper', 'cosine_taper'):
+                    if not ((index == 0 and kwargs['side'] != 'right') or
+                            (index == len(self) - 1 and
+                             kwargs['side'] != 'left')):
+                        continue
+                if method == 'resampling':
+                    template = copy(sec)
+                    template.data = sec.data[:, :0].copy()
+                    templates[j] = template
+                if method == 'time_differential':
+                    last = sec.data[:, -1:].copy()
+                out = getattr(sec, method)(**kwargs)
+                if method == 'time_integration':
+                    kwargs['c'] = sec.data[:, -1:].copy()
+                elif method == 'time_differential':
+                    kwargs['prepend'] = last
+                elif method in filters or method == 'resampling':
+                    kwargs['zi'] = out
+            return sec
+
+        def finish():
+            nonlocal pending
+            # A tail from an upstream resampler first passes through the
+            # remaining pipeline, before downstream resamplers are finalized.
+            for j, method in enumerate(method_list):
+                state = kwargs_list[j].get('zi')
+                if method != 'resampling' or not isinstance(state, dict):
+                    continue
+                if j not in templates or state['finished']:
+                    continue
+                sec = copy(templates[j])
+                sec.start_time = state['section_next_time']
+                kwargs = dict(kwargs_list[j], final=True)
+                kwargs_list[j]['zi'] = sec.resampling(**kwargs)
+                sec = apply(sec, start=j + 1, index=len(self) - 1)
+                if sec.nsp:
+                    pending = ((pending[0] + sec, pending[1]) if pending else
+                               (sec, self[-1]))
+            result = pending
+            pending = None
+            templates.clear()
+            self._kwargs_initialization(method_list, kwargs_list)
+            return result
+
+        options = dict(file_format=self.file_format)
+        options.update(read_kwargs)
+        for i in tqdm(range(len(self))):
+            f = self[i]
+            try:
+                if os.path.getsize(f) == 0:
+                    raise ValueError('empty file')
+                sec = read(f, ftype=self.ftype, **options)
+                if sec.size == 0:
+                    raise ValueError('empty data')
+            except Exception as exc:
+                warnings.warn(f'Error reading {f}: {exc}. Continuous data is '
+                              'interrupted here.')
+                result = finish()
+                if result is not None:
+                    yield result
+                yield None, None
+                previous = None
+                continue
+            signature = (sec.fs, sec.dx, sec.nch, sec.start_channel,
+                         sec.start_distance, getattr(sec, 'gauge_length', None),
+                         sec.data.dtype, sec.scale,
+                         getattr(sec, 'data_type', None))
+            if previous is not None and (
+                    signature != previous[1] or
+                    abs(sec.start_time - previous[0]) >
+                    min(tolerance, 0.5 / sec.fs)):
+                warnings.warn(f'Acquisition gap or metadata change before {f}; '
+                              'finalizing and restarting the resampling stream.')
+                result = finish()
+                if result is not None:
+                    yield result
+                yield None, None
+            previous = sec.end_time, signature
+            sec = apply(sec, index=i)
+            if sec.nsp:
+                if pending is not None:
+                    yield pending
+                pending = sec, f
+        result = finish()
+        if result is not None:
+            yield result
+
+    def _process_resampling(self, method_list, kwargs_list, savepath, merge,
+                            suffix, ftype, dtype, file_format, tolerance,
+                            read_kwargs):
+        """Save streamed blocks, attaching the final tail to the last block."""
+        count = 0
+        for sec, source in self._resampling_sections(
+                method_list, kwargs_list, tolerance, read_kwargs):
+            if sec is None:
+                if count:
+                    merged.save(filepath, ftype=ftype, file_format=file_format,
+                                dtype=dtype)
+                    count = 0
+                continue
+            if count and (sec.fs != merged.fs or sec.dx != merged.dx or
+                          sec.nch != merged.nch or
+                          abs(sec.start_time - merged.end_time) >
+                          min(tolerance, 0.5 / sec.fs)):
+                merged.save(filepath, ftype=ftype, file_format=file_format,
+                            dtype=dtype)
+                count = 0
+            if not count:
+                merged = sec
+                stem, ext = os.path.splitext(os.path.basename(source))
+                if ftype is not None:
+                    ext = '.' + ftype.lstrip('.')
+                filepath = os.path.join(savepath, stem + suffix + ext)
+            else:
+                merged += sec
+            count += 1
+            if count == merge:
+                merged.save(filepath, ftype=ftype, file_format=file_format,
+                            dtype=dtype)
+                count = 0
+        if count:
+            merged.save(filepath, ftype=ftype, file_format=file_format,
+                        dtype=dtype)
 
     def _section_method_parameters(self, method):
         func = getattr(Section, method)
@@ -401,6 +551,17 @@ class Collection(object):
             method_list.pkl and kwargs_list.pkl in savepath.
         :param tolerance: float. Tolerance for checking continuity of data.
         :param read_kwargs: dict. Paramters for read function.
+
+        An operation ``['resampling', {'fs': 200}]`` automatically carries
+        FIR context and rational sampling phase between consecutive files.
+        The delayed tail is flushed at the collection end, acquisition gaps,
+        unreadable/empty files and changes in input sampling/spatial metadata.
+        Streams restart after interruptions. Timing continuity for resampling
+        is limited to half an input sample or ``tolerance``, whichever is
+        smaller. Only constant boundary padding is supported in this mode.
+        Output block lengths and start times can move across input-file
+        boundaries; the last block includes the final tail. No empty files
+        are written. ``merge`` counts nonempty output blocks in this mode.
         """
         os.makedirs(savepath, exist_ok=True)
         method_file = os.path.join(savepath, 'method_list.pkl')
@@ -420,7 +581,12 @@ class Collection(object):
             merge = len(self)
         m = 0
         try:
-            for i in tqdm(range(len(self))):
+            if 'resampling' in method_list:
+                self._process_resampling(
+                    method_list, kwargs_list, savepath, merge, suffix, ftype,
+                    dtype, file_format, tolerance, read_kwargs)
+            iterator = [] if 'resampling' in method_list else tqdm(range(len(self)))
+            for i in iterator:
                 f = self[i]
                 if os.path.getsize(f) == 0:
                     warnings.warn(f'{f} is an empty file. Continuous data is '
@@ -570,8 +736,7 @@ class Collection(object):
         This uses :meth:`process`, retaining IIR state across continuous
         files when filtering is enabled. A factor of 12 changes 2500 Hz to
         208.33333333333334 Hz, not 200 Hz. For exact rational resampling use
-        :meth:`daspy.Section.resampling` with suitable segment/block handling;
-        it does not automatically preserve FIR context between calls.
+        :meth:`resampling`, which preserves FIR context and sampling phase.
 
         .. code-block:: python
 
@@ -580,6 +745,45 @@ class Collection(object):
         operation_kwargs, read_kwargs = self._split_process_kwargs(
             'downsampling', kwargs)
         self.process([['downsampling', operation_kwargs]], savepath=savepath,
+                     merge=merge, suffix=suffix, ftype=ftype, dtype=dtype,
+                     file_format=file_format, save_operations=save_operations,
+                     tolerance=tolerance, **read_kwargs)
+
+    def resampling(self, fs, savepath='./processed', merge=1,
+                   suffix='_resampling', ftype=None, dtype=None,
+                   file_format='auto', save_operations=False, tolerance=0.5,
+                   **kwargs):
+        """
+        Continuously resample and save files with polyphase FIR filtering.
+
+        :param fs: Target sampling rate in Hz, for example 200.
+        :param savepath: Output directory.
+        :param merge: Number of nonempty output blocks to merge, or ``'all'``.
+        :param suffix: Suffix appended to output filenames.
+        :param ftype: Output file type, or None to retain the input extension.
+        :param dtype: Optional output dtype passed to the writer.
+        :param file_format: Output file layout passed to the writer.
+        :param save_operations: Save the operation description after processing.
+        :param tolerance: Maximum timing tolerance in seconds. Resampling also
+            requires agreement within half an input sample.
+        :param kwargs: Options for :meth:`daspy.Section.resampling`, including
+            ``window`` and constant ``cval``, and reader options such as
+            ``chmin``/``chmax``. ``zi`` and ``final`` are managed by the pipeline.
+        :return: None. Results are written to ``savepath``.
+
+        FIR history and rational sampling phase are retained across files.
+        The default filter needs about 50 ms future context for 2400/2500
+        to 200 Hz. The final tail is included, and gaps start a new stream.
+        See :meth:`process` for block boundaries and interruption handling.
+
+        .. code-block:: python
+
+           coll.resampling(fs=200, savepath="processed", suffix="_200Hz")
+        """
+        operation_kwargs, read_kwargs = self._split_process_kwargs(
+            'resampling', kwargs)
+        operation_kwargs['fs'] = fs
+        self.process([['resampling', operation_kwargs]], savepath=savepath,
                      merge=merge, suffix=suffix, ftype=ftype, dtype=dtype,
                      file_format=file_format, save_operations=save_operations,
                      tolerance=tolerance, **read_kwargs)
