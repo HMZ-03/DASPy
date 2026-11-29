@@ -91,7 +91,7 @@ def spectrogram(data, fs, nperseg=256, noverlap=None, nfft=None, detrend=False,
     :param noverlap: int. Number of points to overlap between segments. If None,
         noverlap = nperseg // 2.
     :param nfft: int. Length of the FFT used. None = nperseg.
-    :param detrend : str or bool. Specifies whether and how to detrend each
+    :param detrend: str or bool. Specifies whether and how to detrend each
         segment.  'linear' or 'detrend' or True = detrend, 'constant' or
         'demean' = demean.
     :param boundary: str or None. Specifies whether the input signal is extended

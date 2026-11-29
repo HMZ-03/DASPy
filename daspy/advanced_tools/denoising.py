@@ -77,7 +77,7 @@ def common_mode_noise_removal(data, method='median'):
     Remove common mode noise (sometimes called horizontal noise) from data.
 
     :param data: numpy.ndarray. Data to remove common mode noise.
-    :param method:str. Method for extracting commmon mode noise. 'median' or
+    :param method: str. Method for extracting commmon mode noise. 'median' or
         'mean'
     :return: numpy.ndarray. Denoised data.
     """

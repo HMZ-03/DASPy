@@ -4,9 +4,11 @@ Date: 2025.10.30
 Email: hmz2018@mail.ustc.edu.cn"""
 
 import warnings
+from fractions import Fraction
+from numbers import Integral
 import numpy as np
 from numpy.fft import rfft, irfft, rfftfreq
-from scipy.signal import detrend
+from scipy.signal import detrend, resample_poly
 from scipy.signal.windows import tukey
 from daspy.basic_tools.filter import lowpass_cheby_2
 
@@ -20,7 +22,7 @@ def phase2strain(data, lam, e, n, gl):
     :param e: float. photo-slastic scaling factor for logitudinal strain in
         isotropic material.
     :param n: float. Refractive index of the sensing fiber.
-    :paran guage_length: float. Gauge length.
+    :param gl: float. Gauge length.
     :return: Strain data.
     """
     return data * lam / (e * 4 * np.pi * n * gl)
@@ -134,14 +136,43 @@ def cosine_taper(data, p=0.1, side='both'):
 
 def downsampling(data, xint=None, tint=None, stack=True, lowpass_filter=True):
     """
-    Downsample DAS data.
+    Reduce spatial and/or temporal sampling by integer factors.
 
-    :param data: numpy.ndarray. Data to downsample can be 1-D or 2-D.
-    :param xint: int. Spatial downsampling factor.
-    :param tint: int. Time downsampling factor.
-    :param lowpass_filter: bool. Lowpass cheby2 filter before time downsampling
-        or not.
-    :return: Downsampled data.
+    :param data: One-dimensional time series or two-dimensional array with
+        shape ``(channels, samples)``. Spatial processing requires 2-D data.
+    :type data: numpy.ndarray
+    :param xint: Positive integer spatial factor. ``None`` or 1 leaves
+        spatial sampling unchanged.
+    :type xint: int or None
+    :param tint: Positive integer temporal factor. After filtering, retain
+        every ``tint``-th sample along the last axis. ``None`` or 1 leaves
+        temporal sampling unchanged.
+    :type tint: int or None
+    :param stack: Average groups of ``xint`` adjacent channels if True;
+        otherwise retain every ``xint``-th channel. Incomplete groups are
+        discarded when averaging. This option does not affect time sampling.
+    :type stack: bool
+    :param lowpass_filter: Apply a single-pass Chebyshev II IIR anti-aliasing
+        lowpass before temporal decimation. Its stopband edge is the new
+        Nyquist frequency. Set False only if suitable filtering has already
+        been applied. Single-pass filtering introduces phase delay.
+    :type lowpass_filter: bool
+    :return: A new downsampled array. The input is not modified. Output dtype
+        follows the applied averaging/filtering operations.
+    :rtype: numpy.ndarray
+
+    .. note::
+       This function has no sampling-rate metadata. With ``tint=12``,
+       2500 Hz becomes 208.33333333333334 Hz, not 200 Hz. Use
+       :func:`resampling` for a non-integer rate conversion. Independent
+       filtering of adjacent files can create boundary transients.
+
+    .. rubric:: Example
+
+    >>> import numpy as np
+    >>> from daspy.basic_tools import downsampling
+    >>> downsampling(np.arange(12.), tint=3, lowpass_filter=False)
+    array([0., 3., 6., 9.])
     """
     data_ds = data.copy()
     if xint and xint > 1:
@@ -157,6 +188,105 @@ def downsampling(data, xint=None, tint=None, stack=True, lowpass_filter=True):
         else:
             data_ds = data_ds[:, ::tint].copy()
     return data_ds
+
+
+def _resampling_ratio(fs, fs_new, max_denominator):
+    """Validate rates and obtain a sufficiently accurate rational ratio."""
+    if (isinstance(max_denominator, (bool, np.bool_)) or
+            not isinstance(max_denominator, Integral) or max_denominator < 1):
+        raise ValueError('max_denominator must be a positive integer')
+    rates = []
+    for name, value in [('fs', fs), ('fs_new', fs_new)]:
+        if isinstance(value, (bool, np.bool_)) or not np.isscalar(value):
+            raise ValueError(f'{name} must be a positive finite sampling rate')
+        try:
+            value = float(value)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(f'{name} must be a positive finite sampling rate') from exc
+        if not np.isfinite(value) or value <= 0:
+            raise ValueError(f'{name} must be a positive finite sampling rate')
+        rates.append(value)
+    ratio = (Fraction(str(rates[1])) / Fraction(str(rates[0]))).limit_denominator(
+        int(max_denominator))
+    achieved = rates[0] * ratio.numerator / ratio.denominator
+    if ratio.numerator < 1 or not np.isclose(
+            achieved, rates[1], rtol=1e-12, atol=0):
+        raise ValueError('Target rate cannot be represented accurately; '
+                         'increase max_denominator')
+    return ratio.numerator, ratio.denominator
+
+
+def resampling(data, fs, fs_new, window=('kaiser', 5.0), padtype='constant',
+               cval=None, max_denominator=1000000):
+    """
+    Resample a time series to a target rate with polyphase FIR filtering.
+
+    :param data: Nonempty 1-D time series or 2-D array with shape
+        ``(channels, samples)``. Only the last (time) axis is resampled.
+    :type data: numpy.ndarray
+    :param fs: Original sampling rate in Hz; must be positive and finite.
+    :type fs: float
+    :param fs_new: Target sampling rate in Hz; may be higher or lower than
+        ``fs`` and need not be an integer divisor of it.
+    :type fs_new: float
+    :param window: FIR design window, or explicit FIR coefficients, passed to
+        :func:`scipy.signal.resample_poly`. The default is a Kaiser window
+        with beta 5.0. Custom coefficients operate at the upsampled rate;
+        use symmetric, odd-length coefficients for zero-phase alignment.
+    :type window: str, tuple or array_like
+    :param padtype: Boundary extension passed to SciPy. Default ``'constant'``
+        extends with zeros when ``cval`` is None; ``'line'`` extends trends.
+    :type padtype: str
+    :param cval: Constant boundary value; only supported for constant padding.
+    :type cval: float or None
+    :param max_denominator: Largest denominator used to approximate
+        ``fs_new / fs`` as a rational number. A relative rate error greater
+        than 1e-12 is rejected rather than silently assigning a wrong rate.
+    :type max_denominator: int
+    :return: A new array with ``ceil(n_samples * up / down)`` time samples.
+        Channel count is unchanged. Integer input is converted to float64
+        before filtering; floating/complex input follows SciPy's dtype rules.
+        Equal rates return an independent copy without filtering or casting.
+    :rtype: numpy.ndarray
+    :raises ValueError: If rates, ratio accuracy, shape or dtype are invalid.
+
+    The reduced ratio ``up / down`` determines the effective output rate
+    ``fs * up / down``. For 2500 to 200 Hz, ``up=2`` and ``down=25``. Unlike
+    :func:`downsampling`, this is not limited to integer decimation.
+
+    .. note::
+       The default symmetric FIR is delay-compensated for offline processing;
+       it is not a causal, zero-latency streaming filter. Anti-aliasing removes
+       high frequencies during rate reduction, with a finite transition band.
+       The start-time grid is retained, but rounding the sample count can
+       change the end boundary by less than one output sampling interval.
+       File/block boundaries still require overlap and a consistent sampling
+       grid; this function does not retain filter state between calls.
+
+    .. rubric:: Example
+
+    >>> import numpy as np
+    >>> from daspy.basic_tools import resampling
+    >>> x = np.ones((2, 150000), dtype=np.float32)  # 60 s at 2500 Hz
+    >>> y = resampling(x, fs=2500, fs_new=200)
+    >>> y.shape
+    (2, 12000)
+
+    .. seealso:: :meth:`daspy.Section.resampling`,
+       :func:`scipy.signal.resample_poly`
+    """
+    data = np.asarray(data)
+    if data.ndim not in (1, 2) or data.size == 0:
+        raise ValueError('data must be a nonempty 1-D or 2-D array')
+    if not np.issubdtype(data.dtype, np.number):
+        raise ValueError('data must have a numeric dtype')
+    up, down = _resampling_ratio(fs, fs_new, max_denominator)
+    if up == down:
+        return data.copy()
+    if np.issubdtype(data.dtype, np.integer):
+        data = data.astype(np.float64)
+    return resample_poly(data, up, down, axis=-1, window=window,
+                         padtype=padtype, cval=cval)
 
 
 def _trimming_index(nch, nsp, dx=None, fs=None, start_channel=0,

@@ -19,7 +19,7 @@ def bandpass(data, fs, freqmin, freqmax, corners=4, zi=None, zerophase=True):
     :param freqmin: Pass band low corner frequency.
     :param freqmax: Pass band high corner frequency.
     :param corners: Filter corners / order.
-    :param zi : None, 0, or array_like. Initial conditions for the cascaded
+    :param zi: None, 0, or array_like. Initial conditions for the cascaded
         filter delays. It is a vector of shape (n_sections, nch, 2). Set to 0 to
         trigger a output of the final filter delay values.
     :param zerophase: If True, apply filter once forwards and once backwards.
@@ -69,7 +69,7 @@ def bandstop(data, fs, freqmin, freqmax, corners=4, zi=None, zerophase=False):
     :param freqmin: Stop band low corner frequency.
     :param freqmax: Stop band high corner frequency.
     :param corners: Filter corners / order.
-    :param zi : None, 0, or array_like. Initial conditions for the cascaded
+    :param zi: None, 0, or array_like. Initial conditions for the cascaded
         filter delays. It is a vector of shape (n_sections, nch, 2). Set to 0 to
         trigger a output of the final filter delay values.
     :param zerophase: If True, apply filter once forwards and once backwards.
@@ -116,7 +116,7 @@ def lowpass(data, fs, freq, corners=4, zi=None, zerophase=False):
     :param fs: Sampling rate in Hz.
     :param freq: Filter corner frequency.
     :param corners: Filter corners / order.
-    :param zi : None, 0, or array_like. Initial conditions for the cascaded
+    :param zi: None, 0, or array_like. Initial conditions for the cascaded
         filter delays. It is a vector of shape (n_sections, nch, 2). Set to 0 to
         trigger a output of the final filter delay values.
     :param zerophase: If True, apply filter once forwards and once backwards.
@@ -162,7 +162,7 @@ def lowpass_cheby_2(data, fs, freq, maxorder=12, zi=None, ba=False,
     :param fs: Sampling rate in Hz.
     :param freq: The frequency above which signals are attenuated with 95 dB.
     :param maxorder: Maximal order of the designed cheby2 filter.
-    :param zi : None, 0, or array_like. Initial conditions for the cascaded
+    :param zi: None, 0, or array_like. Initial conditions for the cascaded
         filter delays. It is a vector of shape (n_sections, nch, 2). Set to 0 to
         trigger a output of the final filter delay values.
     :param ba: If True return only the filter coefficients (b, a) instead of

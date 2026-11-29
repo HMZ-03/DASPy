@@ -760,7 +760,7 @@ def read_json(fname, output_type='dict'):
     """
     Read .json metadata file.
 
-    See :cite:`Lai2024` for format details.
+    See ``Lai2024`` for format details.
 
     :param fname: Path of json file.
     :type fname: str or pathlib.PosixPath

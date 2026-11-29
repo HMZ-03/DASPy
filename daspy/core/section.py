@@ -15,6 +15,7 @@ from daspy.basic_tools.visualization import plot
 from daspy.basic_tools.preprocessing import (phase2strain, normalization,
                                              demeaning, detrending, stacking,
                                              cosine_taper, downsampling,
+                                             resampling, _resampling_ratio,
                                              padding, _trimming_index,
                                              time_integration,
                                              time_differential,
@@ -795,18 +796,45 @@ class Section(object):
     def downsampling(self, xint=None, tint=None, fs=None, dx=None, stack=True,
                      lowpass_filter=True):
         """
-        Downsample DAS data.
+        Reduce sampling by integer factors, modifying this Section in place.
 
-        :param xint: int. Spatial downsampling factor.
-        :param tint: int. Time downsampling factor.
-        :param fs: float. Target sampling rate after downsampling. It is used
-            if tint is None.
-        :param dx: float. Target channel interval after downsampling. It is
-            used if xint is None.
-        :param stack: bool. If True, stacking will replace decimation.
-        :param lowpass_filter: bool. Lowpass cheby2 filter before time
-            downsampling or not.
-        :return: Downsampled data.
+        :param xint: Positive integer spatial factor. Takes precedence over
+            ``dx``. None or 1 leaves spatial sampling unchanged.
+        :type xint: int or None
+        :param tint: Positive integer temporal factor. Takes precedence over
+            ``fs``. None or 1 leaves temporal sampling unchanged.
+        :type tint: int or None
+        :param fs: Requested sampling rate in Hz, used only when ``tint`` is
+            None. The factor is ``round(self.fs / fs)``, so the achieved rate
+            is generally not exactly the requested rate.
+        :type fs: float or None
+        :param dx: Requested channel spacing in metres, used only when
+            ``xint`` is None. The factor is ``round(dx / self.dx)``.
+        :type dx: float or None
+        :param stack: Average complete groups of adjacent channels if True;
+            otherwise select every ``xint``-th channel.
+        :type stack: bool
+        :param lowpass_filter: Apply a single-pass Chebyshev II IIR lowpass
+            before time decimation. This introduces phase delay; disable
+            only after suitable anti-aliasing filtering has been applied.
+        :type lowpass_filter: bool
+        :return: This Section, with data and sampling metadata updated.
+        :rtype: Section
+
+        The start time is unchanged. ``self.fs`` and ``self.dx`` reflect the
+        actual integer factors applied. For an exact non-integer temporal
+        rate conversion, use :meth:`resampling` instead.
+
+        .. rubric:: Example
+
+        >>> import numpy as np
+        >>> from daspy import Section
+        >>> sec = Section(np.zeros((2, 150000)), dx=9.6, fs=2500)
+        >>> sec.downsampling(tint=12).fs
+        208.33333333333334
+
+        .. seealso:: :func:`daspy.basic_tools.preprocessing.downsampling`,
+           :meth:`resampling`
         """
         if xint is None and dx is not None:
             xint = round(dx / self.dx)
@@ -820,6 +848,66 @@ class Section(object):
                 self.gauge_length += self.dx * (xint - 1)
         if tint and tint > 1:
             self.fs /= tint
+        return self
+
+    def resampling(self, fs, window=('kaiser', 5.0), padtype='constant',
+                   cval=None, max_denominator=1000000):
+        """
+        Resample the time axis to a target rate with polyphase FIR filtering.
+
+        :param fs: Positive finite target sampling rate in Hz. This can be
+            higher or lower than the current rate, including non-integer
+            conversions such as 2500 to 200 Hz.
+        :type fs: float
+        :param window: FIR window or coefficients passed to SciPy. The
+            default is ``('kaiser', 5.0)``.
+        :type window: str, tuple or array_like
+        :param padtype: Boundary extension; defaults to zero extension via
+            ``'constant'``. See :func:`scipy.signal.resample_poly`.
+        :type padtype: str
+        :param cval: Constant boundary value, or None for SciPy's default.
+        :type cval: float or None
+        :param max_denominator: Maximum denominator of the sampling-rate
+            ratio; insufficient accuracy raises ValueError.
+        :type max_denominator: int
+        :return: This Section, modified in place. The actual rational output
+            rate is stored in ``self.fs``. Start time, spatial sampling,
+            channel numbers, gauge length and other metadata are unchanged.
+        :rtype: Section
+        :raises ValueError: If the rates, ratio or input data are invalid.
+
+        Unlike :meth:`downsampling`, this method can produce exactly 200 Hz
+        from 2500 Hz (ratio 2/25). It also supports upsampling. Integer data
+        is converted to float64 to avoid quantizing the FIR coefficients.
+        Resampling does not add information or undo prior aliasing.
+
+        .. note::
+           The default FIR is delay-compensated for offline use. Separate
+           files need overlap and a consistent output grid to avoid boundary
+           artifacts. The output sample count is rounded upward, so the end
+           boundary can differ by less than one output sampling interval.
+           This method does not provide a streaming filter state.
+
+        .. rubric:: Example
+
+        >>> import numpy as np
+        >>> from daspy import Section
+        >>> sec = Section(np.ones((2, 150000)), dx=9.6, fs=2500)
+        >>> result = sec.resampling(fs=200)
+        >>> result is sec
+        True
+        >>> sec.shape, sec.fs
+        ((2, 12000), 200.0)
+
+        .. seealso:: :func:`daspy.basic_tools.preprocessing.resampling`,
+           :func:`scipy.signal.resample_poly`
+        """
+        up, down = _resampling_ratio(self.fs, fs, max_denominator)
+        data = resampling(self.data, self.fs, fs, window=window,
+                          padtype=padtype, cval=cval,
+                          max_denominator=max_denominator)
+        self.data = data
+        self.fs = float(self.fs) * up / down
         return self
 
     def trimming(self, xmin=None, xmax=None, chmin=None, chmax=None, tmin=None,
@@ -962,7 +1050,7 @@ class Section(object):
 
         :param freqmin: Pass band low corner frequency.
         :param freqmax: Pass band high corner frequency.
-        :param zi : None, 0, or array_like. Initial conditions for the cascaded
+        :param zi: None, 0, or array_like. Initial conditions for the cascaded
             filter delays. It is a vector of shape (n_sections, nch, 2). Set to
             0 to trigger a output of the final filter delay values.
         :param corners: Filter corners / order.
@@ -987,7 +1075,7 @@ class Section(object):
 
         :param freqmin: Stop band low corner frequency.
         :param freqmax: Stop band high corner frequency.
-        :param zi : None, 0, or array_like. Initial conditions for the cascaded
+        :param zi: None, 0, or array_like. Initial conditions for the cascaded
             filter delays. It is a vector of shape (n_sections, nch, 2). Set to
             0 to trigger a output of the final filter delay values.
         :param corners: Filter corners / order.
@@ -1011,7 +1099,7 @@ class Section(object):
         Butterworth lowpass filter of 'corners' corners.
 
         :param freq: Filter corner frequency.
-        :param zi : None, 0, or array_like. Initial conditions for the cascaded
+        :param zi: None, 0, or array_like. Initial conditions for the cascaded
             filter delays. It is a vector of shape (n_sections, nch, 2). Set to
             0 to trigger a output of the final filter delay values.
         :param corners: Filter corners / order.
@@ -1038,7 +1126,7 @@ class Section(object):
         :param freq: The frequency above which signals are attenuated with 95
             dB.
         :param maxorder: Maximal order of the designed cheby2 filter.
-        :param zi : None, 0, or array_like. Initial conditions for the cascaded
+        :param zi: None, 0, or array_like. Initial conditions for the cascaded
             filter delays. It is a vector of shape (n_sections, nch, 2). Set to 0 to
             trigger a output of the final filter delay values.
         :param ba: If True return only the filter coefficients (b, a) instead of
@@ -1066,7 +1154,7 @@ class Section(object):
         Butterworth highpass filter of 'corners' corners.
 
         :param freq: Filter corner frequency.
-        :param zi : None, 0, or array_like. Initial conditions for the cascaded
+        :param zi: None, 0, or array_like. Initial conditions for the cascaded
             filter delays. It is a vector of shape (n_sections, nch, 2). Set to
             0 to trigger a output of the final filter delay values.
         :param corners: Filter corners / order.
@@ -1119,7 +1207,7 @@ class Section(object):
             None, noverlap = nperseg // 2. Defaults to None.
         :param nfft: int. Length of the FFT used, if a zero padded FFT is
             desired. If None, the FFT length is nperseg. Defaults to None.
-        :param detrend : str or bool. Specifies whether and how to detrend each
+        :param detrend: str or bool. Specifies whether and how to detrend each
             segment.  'linear' or 'detrend' or True = detrend, 'constant' or
             'demean' = demean.
         :param average: 'mean' or 'median. Method to use when averaging
@@ -1140,7 +1228,7 @@ class Section(object):
         :param noverlap: int. Number of points to overlap between segments. If
             None, noverlap = nperseg // 2.
         :param nfft: int. Length of the FFT used. None = nperseg.
-        :param detrend : str or bool. Specifies whether and how to detrend each
+        :param detrend: str or bool. Specifies whether and how to detrend each
             segment.  'linear' or 'detrend' or True = detrend, 'constant' or
             'demean' = demean.
         :param boundary: str or None. Specifies whether the input signal is

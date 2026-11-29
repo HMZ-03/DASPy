@@ -397,7 +397,7 @@ class Collection(object):
         :param file_format: Format in which the file is saved.
         :type file_format: str or function
         :param dtype: str. The data type of the saved data.
-        :parma save_operations: bool. If True, save the operations to
+        :param save_operations: bool. If True, save the operations to
             method_list.pkl and kwargs_list.pkl in savepath.
         :param tolerance: float. Tolerance for checking continuity of data.
         :param read_kwargs: dict. Paramters for read function.
@@ -543,7 +543,39 @@ class Collection(object):
                      file_format='auto', save_operations=False, tolerance=0.5,
                      **kwargs):
         """
-        Downsampling of data.
+        Process and save collection files using integer-factor downsampling.
+
+        :param savepath: Output directory.
+        :type savepath: str
+        :param merge: Number of processed files to merge, or ``'all'``.
+        :type merge: int or str
+        :param suffix: Suffix appended to output filenames.
+        :type suffix: str
+        :param ftype: Output type; None infers the input type.
+        :type ftype: str or None
+        :param dtype: Optional output dtype passed to the writer.
+        :param file_format: Output layout passed to the writer.
+        :param save_operations: Save the processing-operation description.
+        :type save_operations: bool
+        :param tolerance: Allowed timing error in seconds when deciding
+            whether input files are continuous.
+        :type tolerance: float
+        :param kwargs: Processing and reader keyword arguments. Use integer
+            ``tint`` for temporal decimation, ``xint`` for spatial reduction,
+            ``stack`` for spatial averaging, and ``lowpass_filter`` to control
+            the anti-aliasing filter. Other reader options are forwarded to
+            :func:`daspy.read`.
+        :return: None. Results are written to ``savepath``.
+
+        This uses :meth:`process`, retaining IIR state across continuous
+        files when filtering is enabled. A factor of 12 changes 2500 Hz to
+        208.33333333333334 Hz, not 200 Hz. For exact rational resampling use
+        :meth:`daspy.Section.resampling` with suitable segment/block handling;
+        it does not automatically preserve FIR context between calls.
+
+        .. code-block:: python
+
+           coll.downsampling(tint=12, savepath="processed", suffix="_ds12")
         """
         operation_kwargs, read_kwargs = self._split_process_kwargs(
             'downsampling', kwargs)
